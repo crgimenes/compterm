@@ -2,6 +2,7 @@ package screen
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -16,6 +17,15 @@ import (
 	"github.com/crgimenes/compterm/protocol"
 	"github.com/crgimenes/compterm/stream"
 )
+
+const (
+	// maxQueued has to exceed the worst-case snapshot, which is queued whole:
+	// 1000 history lines of truecolor cells reach about 13MB.
+	maxQueued    = 16 << 20
+	writeTimeout = 30 * time.Second
+)
+
+var errSlowClient = errors.New("client is too slow, queue is full")
 
 // Screen broadcasts a single terminal to every attached client. It keeps an
 // authoritative in-memory terminal emulator so new clients can be brought to
@@ -47,6 +57,7 @@ type Client struct {
 	outbuff   []byte
 	mx        sync.Mutex
 	done      chan struct{}
+	closeOnce sync.Once
 }
 
 func New(rows, columns int) *Screen {
@@ -286,14 +297,14 @@ func NewClient(conn *websocket.Conn) *Client {
 	return c
 }
 
+// Close skips the websocket close handshake: it can wait seconds on a stalled
+// viewer, and broadcast calls Close while every other viewer waits.
 func (c *Client) Close() {
-	select {
-	case <-c.done:
-		return
-	default:
+	c.closeOnce.Do(func() {
 		close(c.done)
-		_ = c.conn.Close(websocket.StatusNormalClosure, "")
-	}
+		_ = c.bs.Close() // wakes writeLoop, which would otherwise block forever
+		_ = c.conn.CloseNow()
+	})
 }
 
 // IsClosed reports whether the client is closed.
@@ -310,6 +321,11 @@ func (c *Client) IsClosed() bool {
 func (c *Client) Send(prefix byte, p []byte) (err error) {
 	c.mx.Lock()
 	defer c.mx.Unlock()
+
+	if c.bs.Len() > maxQueued {
+		return errSlowClient
+	}
+
 	ln, err := protocol.Encode(c.outbuff, p, prefix)
 	if err != nil {
 		return err
@@ -365,11 +381,12 @@ func (c *Client) writeLoop() {
 		default:
 			n, err := c.bs.Read(buff)
 			if err != nil {
-				log.Printf("error reading from byte stream: %s\r\n", err)
 				return
 			}
 
-			err = c.conn.Write(context.Background(), websocket.MessageBinary, buff[:n])
+			ctx, cancel := context.WithTimeout(context.Background(), writeTimeout)
+			err = c.conn.Write(ctx, websocket.MessageBinary, buff[:n])
+			cancel()
 			if err != nil {
 				cs := websocket.CloseStatus(err)
 				if cs != websocket.StatusNormalClosure &&

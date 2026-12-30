@@ -10,6 +10,9 @@ import (
 	"unicode/utf8"
 )
 
+// maxParam keeps a hostile CSI parameter from overflowing row*column math.
+const maxParam = 9999
+
 type stateFn func(t *Terminal, r rune) (stateFn, error)
 
 // Terminal is an in memory terminal emulator
@@ -112,10 +115,13 @@ func (t *Terminal) Clear() {
 	t.mux.Lock()
 	defer t.mux.Unlock()
 
-	s := t.screens[t.screenTarget]
-	s.cursor = [2]int{}
-	sz := s.size
+	t.clearLocked()
+}
+
+func (t *Terminal) clearLocked() {
+	t.screens[t.screenTarget].cursor = [2]int{}
 	// reset virtual scroll as well
+	sz := t.screens[0].size
 	t.screens[0].cells = make([]Cell, sz[0]*sz[1])
 }
 
@@ -281,7 +287,7 @@ func (t *Terminal) normal(r rune) (stateFn, error) {
 			if offs+1 < len(screen) {
 				screen[offs+1] = Cell{cont: true, SGRState: t.cstate}
 			}
-			s.cursor[1]++
+			s.cursor[1] = min(s.cursor[1]+1, cols)
 		}
 	}
 	return nil, nil
@@ -302,7 +308,7 @@ func (t *Terminal) esc(r rune) (stateFn, error) {
 		return t.ignore(1, (*Terminal).normal), nil // set G0 charset (ignore next rune and go to normal state)
 	case 'c':
 		// TODO: should be t.Reset() and reset state
-		t.Clear()
+		t.clearLocked()
 	case 'M': // Reverse Index (move cursor up, scrolling if needed)
 		s.cursor[0] = max(0, s.cursor[0]-1)
 	case 'k':
@@ -415,7 +421,7 @@ func (t *Terminal) csi() stateFn {
 				p = append(p, 0)
 			}
 			last := len(p) - 1
-			p[last] = p[last]*10 + int(r-'0')
+			p[last] = min(p[last]*10+int(r-'0'), maxParam)
 			return nil, nil
 		}
 
@@ -518,14 +524,15 @@ func (t *Terminal) csi() stateFn {
 			lr := max(s.cursor[0], 0)
 			loff := clamp(lr*cols, 0, len(region))
 			eoff := clamp(loff+n*cols, 0, len(region))
-			copy(region[loff:], region[eoff:])
-			fill(region[len(region)-n*cols:], Cell{})
+			kept := copy(region[loff:], region[eoff:])
+			fill(region[loff+kept:], Cell{})
 		case 'P': // Delete chars in line it will move the rest of the line to the left
 			n := 1
 			getParams(p, &n)
 
 			line := t.screenLine(s.cursor[0])
 
+			n = min(n, len(line)-s.cursor[1])
 			copy(line[s.cursor[1]:], line[s.cursor[1]+n:])
 			fill(line[len(line)-n:], Cell{})
 		case 'X': // Erase chars
@@ -563,13 +570,17 @@ func (t *Terminal) csi() stateFn {
 		case 'c':
 			// TODO: {lpf} (comment by copilot: Send device attributes)
 		case 'h':
-			switch p[0] {
+			mode := 0
+			getParams(p, &mode)
+			switch mode {
 			// enter private mode
 			case 1049:
+				// the primary keeps its old size while the alt screen is resized
+				cursor := t.screens[0].cursor
 				t.screens[1] = &Grid{
 					cells:  make([]Cell, rows*cols),
 					size:   [2]int{rows, cols},
-					cursor: t.screens[0].cursor,
+					cursor: [2]int{min(cursor[0], rows-1), min(cursor[1], cols)},
 				}
 				t.screenTarget = 1
 
@@ -577,7 +588,9 @@ func (t *Terminal) csi() stateFn {
 				// TODO: Turn focus report ON
 			}
 		case 'l':
-			switch p[0] {
+			mode := 0
+			getParams(p, &mode)
+			switch mode {
 			// restore private mode
 			case 1049:
 				t.screens[0].ResizeAndReflow(rows, cols)
@@ -591,6 +604,7 @@ func (t *Terminal) csi() stateFn {
 		case 'r':
 			top, bottom := 1, rows
 			getParams(p, &top, &bottom)
+			top, bottom = clamp(top, 1, rows), clamp(bottom, 1, rows)
 
 			switch {
 			// Invert order if top is bigger (alacritty)
@@ -624,6 +638,7 @@ func (t *Terminal) csi() stateFn {
 
 			region := t.screenScrollRegion()
 
+			n = min(n, len(region)/cols)
 			copy(region, region[n*cols:])
 			fill(region[len(region)-n*cols:], Cell{})
 		case 'T': // Scrolldown
@@ -632,6 +647,7 @@ func (t *Terminal) csi() stateFn {
 
 			region := t.screenScrollRegion()
 
+			n = min(n, len(region)/cols)
 			copy(region[n*cols:], region)
 			fill(region[:n*cols], Cell{})
 		default:
